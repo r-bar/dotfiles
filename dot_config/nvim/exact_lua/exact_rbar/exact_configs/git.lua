@@ -3,6 +3,8 @@
 ---@type ConfigPkg
 local M = {}
 
+local helpers = require("rbar/helpers")
+
 function M.packages(use)
 	use({
 		"https://github.com/tpope/vim-fugitive.git",
@@ -45,7 +47,7 @@ function M.packages(use)
 			"Gwq",
 			"Gwrite",
 		},
-		depedencies = { "tpope/vim-rhubarb" },
+		dependencies = { "tpope/vim-rhubarb" },
 	})
 
 	use({
@@ -154,6 +156,40 @@ function M.packages(use)
 end
 
 function M.config()
+	-- :GitLink copies a commit-pinned forge URL (GitHub, GitLab, Gitea,
+	-- Bitbucket) for the current line or visual range to the clipboard.
+	-- :GitLink! opens it in the browser instead. GitHub users can also use
+	-- fugitive + rhubarb's :.GBrowse! which does the same for GitHub only.
+	vim.api.nvim_create_user_command("GitLink", function(args)
+		local url, err, warn = helpers.git_permalink(0, args.line1, args.line2)
+		if not url then
+			vim.notify("GitLink: " .. err, vim.log.levels.ERROR)
+			return
+		end
+		if warn then
+			vim.notify("GitLink: " .. warn, vim.log.levels.WARN)
+		end
+		if args.bang then
+			vim.ui.open(url)
+		else
+			vim.fn.setreg("+", url)
+			vim.fn.setreg('"', url)
+			vim.notify("Copied " .. url)
+		end
+	end, { range = true, bang = true, desc = "Copy (or with ! open) a forge permalink to the current line(s)" })
+	vim.keymap.set(
+		{ "n", "x" },
+		"<leader>hy",
+		":GitLink<CR>",
+		{ silent = true, desc = "Git: yank forge link to line(s)" }
+	)
+	vim.keymap.set(
+		{ "n", "x" },
+		"<leader>hY",
+		":GitLink!<CR>",
+		{ silent = true, desc = "Git: open forge link to line(s)" }
+	)
+
 	-- when a diff window (from gitsigns diffthis, Gdiffsplit, etc.) is closed
 	-- with a plain :q, its sibling is left with diff/scrollbind/cursorbind
 	-- still set, which then leaks into any future splits of that window. Once

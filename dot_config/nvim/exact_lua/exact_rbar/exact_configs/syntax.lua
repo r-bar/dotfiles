@@ -108,6 +108,14 @@ local function tpl_filetype(path, bufname)
 end
 
 function M.config()
+	-- Ensure .roc files are detected as the correct filetype for treesitter.
+	vim.api.nvim_create_autocmd({ "BufEnter", "BufWinEnter" }, {
+		desc = "Set filetype for .roc files",
+		group = vim.api.nvim_create_augroup("roc_filetype", { clear = true }),
+		pattern = "*.roc",
+		command = "set filetype=roc",
+	})
+
 	-- By manually overriding the filetype, I prevent the yamlls server from
 	-- attaching to helm yaml template files.
 	-- https://www.reddit.com/r/neovim/comments/12ub997/comment/jhvddki/

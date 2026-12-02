@@ -11,12 +11,25 @@ function M.ensure_parsers(selected_parsers)
 	local timeout = nil
 	local selected_parsers = selected_parsers or {}
 
+	-- Filter roc out of the nvim-treesitter-managed list — we supply our own
+	-- queries via after/queries/roc/ and use the upstream parser directly.
+	-- This avoids the recompile-on-every-startup cycle caused by nvim-treesitter's
+	-- bundled revision conflicting with the latest upstream parser.
+	local managed_separately = { roc = true }
+	local parsers_to_handle = vim.tbl_filter(function(lang)
+		return not managed_separately[lang]
+	end, selected_parsers)
+
+	-- Also ensure roc is filtered out of the installed list before we check
+	-- for orphans, so we don't accidentally uninstall it.
 	local ts = require("nvim-treesitter")
-	local installed = ts.get_installed()
+	local installed = vim.tbl_filter(function(lang)
+		return not managed_separately[lang]
+	end, ts.get_installed())
 
 	-- Clean up orphaned parsers (installed but removed from nvim-treesitter registry)
 	local installed_set = {}
-	for _, lang in ipairs(selected_parsers) do
+	for _, lang in ipairs(parsers_to_handle) do
 		installed_set[lang] = true
 	end
 	local orphaned = vim.tbl_filter(function(lang)
@@ -37,15 +50,108 @@ function M.ensure_parsers(selected_parsers)
 		end
 	end
 
-	-- Install missing parsers
+	-- Install missing parsers (excluding roc)
 	local to_install = vim.tbl_filter(function(lang)
 		return not vim.list_contains(installed, lang)
-	end, selected_parsers)
+	end, parsers_to_handle)
 	if #to_install > 0 then
 		ts.install(to_install):wait(timeout)
 	end
 
-	ts.update():wait(timeout)
+	-- Nuke stale bundled roc queries from site/. Our after/queries/roc/
+	-- provides the correct queries for the latest upstream parser; the
+	-- bundled ones reference old node types like "<-" that no longer
+	-- exist and would cause a Query error on open.
+	local query_dir = require("nvim-treesitter.config").get_install_dir("queries")
+	if query_dir then
+		local stale = vim.fs.joinpath(query_dir, "roc")
+		if vim.fn.isdirectory(stale) == 1 then
+			vim.fn.delete(stale, "rf")
+		end
+	end
+
+	-- Now handle roc separately via the upstream repo (not nvim-treesitter's
+	-- bunded revision). We build and copy the parser binary ourselves to
+	-- avoid the ABI 14 vs 15 mismatch (the bunded revision is ABI 14, but
+	-- Neovim 0.12 requires ABI 15).
+	M.ensure_roc()
+end
+
+---Ensure the roc parser binary is present, compiled from the upstream
+---source (faldor20/tree-sitter-roc@master).  Does nothing if the binary
+---already exists and its ABI matches what Neovim expects.
+function M.ensure_roc()
+	local parser_dir = require("nvim-treesitter.config").get_install_dir("parser")
+	if not parser_dir then
+		return
+	end
+
+	local parser_path = vim.fs.joinpath(parser_dir, "roc") .. ".so"
+	local needs_build = false
+
+	-- Check if the ABI version is sufficient (NVim 0.12 requires ABI 15).
+	if vim.fn.filereadable(parser_path) == 1 then
+		local ok, lang = pcall(vim.treesitter.language.inspect, "roc")
+		if not ok or not lang or (lang.abi_version or 0) < 15 then
+			needs_build = true
+		end
+	else
+		needs_build = true
+	end
+
+	if not needs_build then
+		return
+	end
+
+	vim.notify("roc: building parser from upstream (faldor20/tree-sitter-roc@master)", vim.log.levels.INFO)
+
+	-- Clone or update the upstream repo in the NVim cache directory.
+	local cache = vim.fn.stdpath("cache")
+	local repo_dir = vim.fs.joinpath(cache, "tree-sitter-roc")
+	if vim.fn.isdirectory(repo_dir) ~= 1 then
+		vim.fn.system({ "git", "clone", "--depth=1", "https://github.com/faldor20/tree-sitter-roc.git", repo_dir })
+	else
+		vim.fn.system({ "git", "-C", repo_dir, "pull", "--ff-only" })
+	end
+
+	-- Compile the parser from source.
+	local src_dir = vim.fs.joinpath(repo_dir, "src")
+	local cc = vim.fn.executable("cc") == 1 and "cc" or vim.fn.executable("gcc") == 1 and "gcc" or nil
+	if not cc then
+		vim.notify("roc: no C compiler found, skipping parser build", vim.log.levels.WARN)
+		return
+	end
+
+	local out_path = vim.fs.joinpath(repo_dir, "parser.so")
+	local cmd = {
+		cc,
+		"-shared",
+		"-fPIC",
+		"-fvisibility=hidden",
+		"-I",
+		src_dir,
+		"-o",
+		out_path,
+		vim.fs.joinpath(src_dir, "parser.c"),
+		vim.fs.joinpath(src_dir, "scanner.c"),
+		"-lstdc++",
+	}
+	local ret = vim.fn.system(cmd)
+	if vim.v.shell_error ~= 0 then
+		vim.notify("roc: failed to build parser: " .. (ret or ""), vim.log.levels.ERROR)
+		return
+	end
+
+	-- Install the compiled parser.
+	vim.fn.system({ "cp", out_path, parser_path })
+	local head = vim.fn.system({ "git", "-C", repo_dir, "rev-parse", "HEAD" }):gsub("%s+$", "")
+	local revfile =
+		vim.fs.joinpath(require("nvim-treesitter.config").get_install_dir("parser-info") or cache, "roc.revision")
+	local f, err = io.open(revfile, "w")
+	if f then
+		f:write(head)
+		f:close()
+	end
 end
 
 function M.packages(use)
@@ -56,6 +162,7 @@ function M.packages(use)
 		build = ":TSUpdate",
 		config = function()
 			local ts = require("nvim-treesitter")
+
 			-- • {tier}  `(integer?)` Only return languages of specified {tier}
 			-- (`1`: stable, `2`: unstable, `3`: unmaintained, `4`: unsupported)
 			-- For the current support list see:
